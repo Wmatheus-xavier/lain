@@ -1,0 +1,19 @@
+# Ambiente virtual e caches Python
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Dados pessoais/locais da máquina
+memoria.db
+memoria.db-*
+acoes.log
+.env
+*.wav
+
+# Modelos pesados de voz e scripts de teste locais
+voz/*
+!voz/.gitkeep
+
+# Sistema operacional
+.DS_Store

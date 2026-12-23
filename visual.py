@@ -5,13 +5,13 @@ import random
 import sys
 import time
 
-# Paleta ANSI sóbria
+# Paleta ANSI 256 cores inspirada em Serial Experiments Lain (CRT frio + carmesim)
 ANSI_RESET = "\033[0m"
-COR_LAIN = "\033[36m"
-COR_GLITCH = "\033[2;36m"
-COR_USUARIO = "\033[90m"
-COR_SISTEMA = "\033[90m"
-COR_ERRO = "\033[31m"
+COR_LAIN = "\033[38;5;152m"
+COR_GLITCH = "\033[38;5;160m"
+COR_USUARIO = "\033[38;5;245m"
+COR_SISTEMA = "\033[38;5;66m"
+COR_ERRO = "\033[38;5;167m"
 
 # Intro curta ao abrir o chat (soma das pausas <= 2.0 s)
 INTRO_LINHAS: tuple[tuple[str, float], ...] = (

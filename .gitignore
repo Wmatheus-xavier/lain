@@ -17,3 +17,7 @@ voz/*
 
 # Sistema operacional
 .DS_Store
+
+# Relatórios locais e backups
+relatorio_revisao.md
+*.db.bak

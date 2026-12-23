@@ -1,6 +1,7 @@
 """Detector de ações via segunda chamada ao Ollama."""
 
 from dataclasses import dataclass
+import http.client
 import json
 import re
 import urllib.error
@@ -13,6 +14,9 @@ ACOES_PERMITIDAS: tuple[str, ...] = (
     "abrir_app",
     "mudar_volume",
     "trocar_wallpaper",
+    "controlar_midia",
+    "mudar_brilho",
+    "tirar_screenshot",
 )
 
 PALAVRAS_CHAVE: tuple[str, ...] = (
@@ -27,12 +31,45 @@ PALAVRAS_CHAVE: tuple[str, ...] = (
     "fundo de tela",
     "papel de parede",
     "terminal",
+    "code",
+    "vscode",
+    "vs code",
+    "spotify",
+    "foot",
+    "btop",
+    "pausa",
+    "pause",
+    "pausar",
+    "toca",
+    "tocar",
+    "play",
+    "próxima",
+    "proxima",
+    "anterior",
+    "música",
+    "musica",
+    "faixa",
+    "pular",
+    "pula",
+    "retoma",
+    "retomar",
+    "brilho",
+    "luminosidade",
+    "screenshot",
+    "print",
+    "printa",
+    "printar",
+    "captura de tela",
+    "capturar tela",
+    "capturar a tela",
+    "foto da tela",
 )
 
 _PADRAO_PALAVRAS_CHAVE = re.compile(
     r"\b(?:" + "|".join(re.escape(palavra) for palavra in PALAVRAS_CHAVE) + r")\b",
     re.IGNORECASE,
 )
+_CONTROLE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 SCHEMA_ACAO: dict[str, object] = {
     "type": "object",
@@ -60,10 +97,13 @@ OPCOES_DETECTOR: dict[str, int | float] = {
 PROMPT_DETECTOR = """Você é um classificador de intenções. Analise apenas a mensagem do usuário e decida se ela pede explicitamente uma das ações permitidas.
 
 Ações permitidas:
-- "abrir_app": pedido para abrir um aplicativo ou programa (arg: nome curto do app, ex.: "terminal", "firefox", "dolphin", "nautilus").
+- "abrir_app": pedido para abrir um aplicativo ou programa (arg: nome curto do app, ex.: "terminal", "firefox", "dolphin", "nautilus", "foot", "code", "vscode", "spotify", "btop").
 - "mudar_volume": pedido para alterar, aumentar, diminuir, silenciar, reativar ou definir o volume/som (arg: número inteiro de 0 a 100 sem "%", "aumentar", "diminuir", "mute" ou "unmute").
 - "trocar_wallpaper": pedido para trocar ou mudar o wallpaper, fundo de tela ou papel de parede (arg: nome do arquivo se informado, ex.: "lain.png", ou "").
-- "nenhuma": conversa comum, pergunta, opinião ou menção sem pedido de ação (arg: "").
+- "controlar_midia": pedido explícito para controlar reprodução de mídia ou música (arg: "play", "pause", "play-pause", "next", "previous" ou "stop").
+- "mudar_brilho": pedido explícito para alterar o brilho ou luminosidade da tela (arg: número inteiro de 5 a 100 sem "%", "aumentar" ou "diminuir").
+- "tirar_screenshot": pedido explícito para tirar print ou captura da tela (arg: nome curto opcional do arquivo sem pastas, ex.: "tela.png", ou "" para nome automático).
+- "nenhuma": conversa comum, comentário ou opinião sem pedido explícito de ação (ex.: "gosto de música", "o monitor está brilhando demais"; arg: "").
 
 Responda somente JSON válido conforme o schema."""
 
@@ -102,7 +142,10 @@ def _validar_resposta(conteudo: str) -> AcaoDetectada:
         return ACAO_NENHUMA
 
     arg_bruto = dados.get("arg", "")
-    arg = " ".join(arg_bruto.split()) if isinstance(arg_bruto, str) else ""
+    if isinstance(arg_bruto, str):
+        arg = " ".join(_CONTROLE_RE.sub(" ", arg_bruto).split())
+    else:
+        arg = ""
     return AcaoDetectada(acao=acao, arg=arg)
 
 
@@ -139,7 +182,16 @@ def detectar_acao(texto_usuario: str, modelo: str = MODELO) -> AcaoDetectada:
             corpo = resposta.read().decode("utf-8")
         dados = json.loads(corpo)
         conteudo = dados["message"]["content"]
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
         return ACAO_NENHUMA
 
     if not isinstance(conteudo, str):

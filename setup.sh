@@ -42,10 +42,26 @@ fi
 "$DIR/venv/bin/pip" install --upgrade pip
 "$DIR/venv/bin/pip" install -r "$DIR/requirements.txt"
 
+verificar_sha256() {
+    local arquivo="$1"
+    local esperado="$2"
+    if [[ -z "$esperado" ]] || ! command -v sha256sum >/dev/null 2>&1; then
+        return 0
+    fi
+    local atual
+    atual="$(sha256sum "$arquivo" | awk '{print $1}')"
+    [[ "$atual" == "$esperado" ]]
+}
+
 baixar_arquivo() {
     local url="$1"
     local destino="$2"
+    local sha256_esperado="${3:-}"
     if [[ -f "$destino" ]]; then
+        if ! verificar_sha256 "$destino" "$sha256_esperado"; then
+            echo "[erro] SHA256 inválido em $destino (esperado: $sha256_esperado)." >&2
+            return 1
+        fi
         echo "[ok] Já existe: $destino"
         return 0
     fi
@@ -58,22 +74,32 @@ baixar_arquivo() {
         echo "[erro] Instale curl ou wget para baixar $url" >&2
         return 1
     fi
+    if ! verificar_sha256 "$destino" "$sha256_esperado"; then
+        echo "[erro] Falha na verificação SHA256 após download de $destino (esperado: $sha256_esperado)." >&2
+        rm -f "$destino"
+        return 1
+    fi
 }
 
 echo "== Verificando modelos Kokoro em $DIR/voz =="
 mkdir -p "$DIR/voz"
 baixar_arquivo \
     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx" \
-    "$DIR/voz/kokoro-v1.0.onnx"
+    "$DIR/voz/kokoro-v1.0.onnx" \
+    "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5"
 baixar_arquivo \
     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin" \
-    "$DIR/voz/voices-v1.0.bin"
+    "$DIR/voz/voices-v1.0.bin" \
+    "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"
 
-if [[ ! -f "$DIR/exemplos.db" && -f "$DIR/dados/exemplos_seed.jsonl" ]]; then
+if [[ -f "$DIR/exemplos.db" ]]; then
+    echo "[ok] Banco de exemplos pronto: $DIR/exemplos.db"
+elif [[ -f "$DIR/dados/exemplos_seed.jsonl" ]]; then
     echo "== Gerando $DIR/exemplos.db a partir do seed =="
     "$DIR/venv/bin/python" "$DIR/importar_exemplos.py" "$DIR/dados/exemplos_seed.jsonl"
+    chmod 600 "$DIR/exemplos.db"
 else
-    echo "[ok] Banco de exemplos pronto: $DIR/exemplos.db"
+    echo "[aviso] Nem exemplos.db nem dados/exemplos_seed.jsonl foram encontrados." >&2
 fi
 
 if command -v ollama >/dev/null 2>&1; then
@@ -87,4 +113,5 @@ fi
 
 echo
 echo "Pronto. Para iniciar a Lain:"
-echo "  $DIR/venv/bin/python $DIR/lain.py"
+echo "  Terminal (CLI): $DIR/venv/bin/python $DIR/lain.py"
+echo "  Interface GUI:  $DIR/venv/bin/python $DIR/lain.py --gui"

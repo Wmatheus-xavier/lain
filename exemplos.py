@@ -16,7 +16,7 @@ N_NUCLEO = 6
 K_RECUPERADOS = 6
 MAX_CARACTERES_EXEMPLOS = 1800
 PONTUACAO_MINIMA = 0.08
-BONUS_ACAO = 0.35
+BONUS_ACAO = 0.15
 MIN_RECUPERADOS_ACIMA_MINIMO = 3
 TAMANHO_RADICAL = 5
 
@@ -270,7 +270,7 @@ class SeletorExemplos:
 
         self._idf = idf
         self._nucleo = nucleo_todos[:N_NUCLEO]
-        self._candidatos = nao_nucleo
+        self._candidatos = [*nao_nucleo, *nucleo_todos[N_NUCLEO:]]
         self._disponivel = True
 
     def selecionar_com_detalhes(self, texto_usuario: str) -> ResultadoSelecao:
@@ -303,7 +303,11 @@ class SeletorExemplos:
 
         if len(recuperados) < MIN_RECUPERADOS_ACIMA_MINIMO:
             ids_usados = {ex.id for _, ex, _ in recuperados}
-            pool = [(nota, ex) for nota, ex in pontuados if ex.id not in ids_usados]
+            pool = [
+                (nota, ex)
+                for nota, ex in pontuados
+                if ex.id not in ids_usados and ex.categoria != "acao"
+            ]
             faltam = min(K_RECUPERADOS - len(recuperados), len(pool))
             if faltam > 0:
                 for nota, ex in random.sample(pool, faltam):

@@ -1,6 +1,8 @@
 """Síntese de voz local da Lain usando Kokoro (kokoro-onnx), sox e pw-play/paplay."""
 
 from collections import deque
+from collections.abc import Callable
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,9 +12,11 @@ from typing import Any
 
 try:
     from kokoro_onnx import Kokoro
+    import numpy as np
     import soundfile as sf
 except ImportError as _erro_import:
     Kokoro = None  # type: ignore[assignment]
+    np = None  # type: ignore[assignment]
     sf = None  # type: ignore[assignment]
     _ERRO_IMPORT_DEPS: str | None = str(_erro_import)
 else:
@@ -71,10 +75,92 @@ def _montar_efeitos_sox() -> list[str]:
     return efeitos
 
 
+def _calcular_envelope_fala(
+    samples: Any, taxa: int, passo_ms: int = 50
+) -> tuple[float, ...]:
+    """Calcula envelope de energia RMS normalizado em passos fixos para animação."""
+    if taxa <= 0:
+        return ()
+    try:
+        total = len(samples)
+    except TypeError:
+        return ()
+    if total == 0:
+        return ()
+
+    passo = max(1, int(taxa * passo_ms / 1000))
+    brutos: list[float] = []
+    for i in range(0, total, passo):
+        bloco = samples[i : i + passo]
+        n = len(bloco)
+        if n == 0:
+            continue
+        try:
+            rms = math.sqrt(float((bloco * bloco).mean()))
+        except TypeError:
+            rms = math.sqrt(sum(float(x) * float(x) for x in bloco) / n)
+        brutos.append(rms)
+
+    if not brutos:
+        return ()
+    pico = max(brutos)
+    if pico <= 1e-6:
+        return tuple(0.0 for _ in brutos)
+    escala = max(pico, 0.04)
+    return tuple(round(min(1.0, valor / escala), 2) for valor in brutos)
+
+
+def _comprimir_silencio(
+    samples: Any,
+    taxa: int,
+    max_silencio_ms: int = 350,
+    margem_pontas_ms: int = 20,
+    limiar: float = 0.004,
+) -> Any:
+    """Apara silêncio morto nas pontas e comprime pausas longas (>350 ms) em RAM."""
+    if np is None or taxa <= 0:
+        return samples
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return arr
+
+    ativos = np.where(np.abs(arr) > limiar)[0]
+    if ativos.size == 0:
+        return arr[:0]
+
+    margem = max(0, int(taxa * margem_pontas_ms / 1000))
+    inicio = max(0, int(ativos[0]) - margem)
+    fim = min(arr.size, int(ativos[-1]) + 1 + margem)
+    arr = arr[inicio:fim]
+
+    max_samp = max(1, int(taxa * max_silencio_ms / 1000))
+    frame = max(1, int(taxa * 0.01))
+    partes: list[Any] = []
+    silencio_acum = 0
+    for i in range(0, arr.size, frame):
+        bloco = arr[i : i + frame]
+        rms = math.sqrt(float(np.mean(bloco * bloco)) + 1e-12)
+        if rms < limiar:
+            silencio_acum += bloco.size
+            if silencio_acum <= max_samp:
+                partes.append(bloco)
+        else:
+            silencio_acum = 0
+            partes.append(bloco)
+    return np.concatenate(partes) if partes else arr
+
+
 class GerenciadorVoz:
     """Controla carregamento único do Kokoro e reprodução de falas em segundo plano."""
 
-    def __init__(self, ativo: bool = True) -> None:
+    def __init__(
+        self,
+        ativo: bool = True,
+        on_fala_inicio: Callable[[tuple[float, ...]], None] | None = None,
+        on_fala_fim: Callable[[], None] | None = None,
+        on_fala_audio: Callable[[object, int], None] | None = None,
+        on_fala_frase: Callable[[object, int, str], None] | None = None,
+    ) -> None:
         self._ativo = ativo
         self._mudo = False
         self._encerrado = False
@@ -85,13 +171,20 @@ class GerenciadorVoz:
         self._sintetizando = False
         self._tocando = False
 
+        self._on_fala_inicio = on_fala_inicio
+        self._on_fala_fim = on_fala_fim
+        self._on_fala_audio = on_fala_audio
+        self._on_fala_frase = on_fala_frase
+
         self._modelo: Any | None = None
         self._reprodutor: str | None = None
         self._sox: str | None = None
 
         self._geracao = 0
         self._fila_texto: deque[tuple[int, str]] = deque()
-        self._fila_audio: deque[tuple[int, tempfile.TemporaryDirectory[str], Path]] = deque()
+        self._fila_audio: deque[
+            tuple[int, tempfile.TemporaryDirectory[str], Path, tuple[float, ...], object, int, str]
+        ] = deque()
         self._proc_sintese: subprocess.Popen[bytes] | None = None
         self._proc_play: subprocess.Popen[bytes] | None = None
 
@@ -104,6 +197,49 @@ class GerenciadorVoz:
     def ativo(self) -> bool:
         """Indica se a voz foi habilitada na inicialização (sem --sem-voz)."""
         return self._ativo
+
+    @property
+    def pode_falar(self) -> bool:
+        """Indica se a voz está pronta/habilitada para reproduzir áudio no momento."""
+        with self._lock:
+            return (
+                self._ativo
+                and not self._mudo
+                and not self._indisponivel
+                and not self._encerrado
+            )
+
+    def _notificar_fala_inicio(self, envelope: tuple[float, ...]) -> None:
+        if self._on_fala_inicio is None:
+            return
+        try:
+            self._on_fala_inicio(envelope)
+        except Exception:
+            pass
+
+    def _notificar_fala_fim(self) -> None:
+        if self._on_fala_fim is None:
+            return
+        try:
+            self._on_fala_fim()
+        except Exception:
+            pass
+
+    def _notificar_fala_audio(self, samples: object, taxa: int) -> None:
+        if self._on_fala_audio is None:
+            return
+        try:
+            self._on_fala_audio(samples, taxa)
+        except Exception:
+            pass
+
+    def _notificar_fala_frase(self, samples: object, taxa: int, texto: str) -> None:
+        if self._on_fala_frase is None:
+            return
+        try:
+            self._on_fala_frase(samples, taxa, texto)
+        except Exception:
+            pass
 
     def _avisar_uma_vez(self, mensagem: str) -> None:
         """Exibe apenas um aviso por execução em caso de falha de voz."""
@@ -194,10 +330,25 @@ class GerenciadorVoz:
         with self._condicao:
             self._geracao += 1
             dirs_descartados = self._limpar_filas_bloqueado()
-            self._interromper_processos_bloqueado()
+            procs = self._interromper_processos_bloqueado()
             self._condicao.notify_all()
 
         self._limpar_diretorios(dirs_descartados)
+
+        for proc in procs:
+            try:
+                proc.wait(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        self._notificar_fala_fim()
 
     def alternar_mudo(self) -> bool:
         """Alterna modo mudo; ao silenciar, limpa a fila e interrompe a fala atual."""
@@ -211,6 +362,8 @@ class GerenciadorVoz:
                 self._condicao.notify_all()
             mudo = self._mudo
         self._limpar_diretorios(dirs_descartados)
+        if mudo:
+            self._notificar_fala_fim()
         return mudo
 
     def aguardar(self) -> None:
@@ -243,6 +396,7 @@ class GerenciadorVoz:
             self._condicao.notify_all()
 
         self._limpar_diretorios(dirs_descartados)
+        self._notificar_fala_fim()
 
         for proc in procs:
             try:
@@ -258,7 +412,7 @@ class GerenciadorVoz:
     def _limpar_filas_bloqueado(self) -> list[tempfile.TemporaryDirectory[str]]:
         """Limpa filas de texto e áudio (chamado com self._lock adquirido)."""
         self._fila_texto.clear()
-        dirs_descartados = [pasta_tmp for _, pasta_tmp, _ in self._fila_audio]
+        dirs_descartados = [pasta_tmp for _, pasta_tmp, _, _, _, _, _ in self._fila_audio]
         self._fila_audio.clear()
         return dirs_descartados
 
@@ -298,6 +452,7 @@ class GerenciadorVoz:
                 proc = subprocess.Popen(
                     comando,
                     shell=False,
+                    start_new_session=True,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
@@ -327,6 +482,10 @@ class GerenciadorVoz:
         """Carrega o Kokoro uma vez e sintetiza frases da fila em paralelo à reprodução."""
         try:
             modelo = Kokoro(str(PASTA_VOZ / MODELO_KOKORO), str(PASTA_VOZ / VOZES_KOKORO))
+            try:
+                modelo.create("oi", voice=VOZ_KOKORO, speed=VELOCIDADE, lang=IDIOMA_KOKORO)
+            except Exception:
+                pass
         except Exception as erro:
             with self._condicao:
                 self._indisponivel = True
@@ -377,6 +536,10 @@ class GerenciadorVoz:
         if len(samples) == 0:
             return
 
+        samples = _comprimir_silencio(samples, taxa)
+        if len(samples) == 0:
+            return
+
         with self._lock:
             if self._deve_interromper_bloqueado(geracao):
                 return
@@ -412,10 +575,11 @@ class GerenciadorVoz:
                             f"sox falhou ({erro_sox}); reproduzindo voz sem efeitos."
                         )
 
+            envelope = _calcular_envelope_fala(samples, taxa)
             with self._condicao:
                 if self._deve_interromper_bloqueado(geracao):
                     return
-                self._fila_audio.append((geracao, pasta_tmp, wav_final))
+                self._fila_audio.append((geracao, pasta_tmp, wav_final, envelope, samples, taxa, texto))
                 entregue_para_fila = True
                 self._condicao.notify_all()
         finally:
@@ -433,7 +597,7 @@ class GerenciadorVoz:
                     self._condicao.wait()
                 if self._encerrado or (self._indisponivel and not self._fila_audio):
                     return
-                geracao, pasta_tmp, wav_final = self._fila_audio.popleft()
+                geracao, pasta_tmp, wav_final, envelope, samples, taxa, texto = self._fila_audio.popleft()
                 self._tocando = True
 
             try:
@@ -441,9 +605,17 @@ class GerenciadorVoz:
                     if self._deve_interromper_bloqueado(geracao):
                         continue
 
+                self._notificar_fala_audio(samples, taxa)
+                self._notificar_fala_frase(samples, taxa, texto)
+                self._notificar_fala_inicio(envelope)
                 assert self._reprodutor is not None
+                cmd_play = (
+                    [self._reprodutor, "--latency", "30ms", str(wav_final)]
+                    if Path(self._reprodutor).name == "pw-play"
+                    else [self._reprodutor, str(wav_final)]
+                )
                 ok, erro_play = self._executar_subprocesso(
-                    [self._reprodutor, str(wav_final)],
+                    cmd_play,
                     geracao,
                     "_proc_play",
                 )
@@ -458,4 +630,10 @@ class GerenciadorVoz:
                     pass
                 with self._condicao:
                     self._tocando = False
+                    deve_notificar_fim = (
+                        not self._fila_audio
+                        or self._deve_interromper_bloqueado(geracao)
+                    )
                     self._condicao.notify_all()
+                if deve_notificar_fim:
+                    self._notificar_fala_fim()
